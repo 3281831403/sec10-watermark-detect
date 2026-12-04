@@ -64,9 +64,15 @@ def _ttl(value):
 
 
 def normalize_text(text):
-    """Return the host as folded NFC text without marks and single spaces."""
+    """Return the host as folded NFC text without marks and single spaces.
+
+    Every mark is stripped first, then the remaining text is composed to NFC,
+    runs of whitespace collapse to single spaces and case is folded.  The fold
+    is idempotent: normalising twice yields the same text as normalising once.
+    """
     value = _text(text)
-    value = str(value)
+    value = "".join(char for char in value if char not in MARKS)
+    value = unicodedata.normalize("NFC", value)
     value = " ".join(value.split())
     value = value.casefold()
     if not 1 <= len(value) <= MAX_HOST:
@@ -92,7 +98,13 @@ def payload_bits(payload):
 
 
 def attach_marks(text, payload):
-    """Return the host with one framed bit mark and separator after each word."""
+    """Return the host with one framed bit mark and separator after each word.
+
+    Every placed bit is a complete pair: the bit mark is immediately followed
+    by a separator.  A host already carrying marks, or a payload longer than
+    the available word boundaries, is rejected before anything is written, so
+    no half-finished marked text can escape.
+    """
     value = _text(text)
     if any(char in value for char in MARKS):
         raise ValueError(ERROR)
@@ -104,35 +116,57 @@ def attach_marks(text, payload):
     for index, word in enumerate(words):
         pieces.append(word)
         if index < len(bits):
-            pieces.append((ONE if bits[index] == "1" else ZERO) + (SEP if index < len(bits) - 1 else ""))
+            pieces.append(ONE if bits[index] == "1" else ZERO)
+            pieces.append(SEP)
         if index < len(words) - 1:
             pieces.append(" ")
     return "".join(pieces)
 
 
 def extract_bits(text):
-    """Return the bit string carried by complete mark pairs in document order."""
+    """Return the bit string carried by complete mark pairs in document order.
+
+    Marks are read two at a time: a bit mark (zero or one) immediately followed
+    by a separator.  Any orphan mark, a separator where a bit mark belongs, two
+    bit marks written together, two separators together, an unpaired tail or
+    more than ``MAX_MARKS`` marks rejects the whole document; separators are
+    never skipped over.
+    """
     value = _text(text)
     found = [char for char in value if char in MARKS]
     if not found or len(found) > MAX_MARKS:
         raise ValueError(ERROR)
+    if len(found) % 2:
+        raise ValueError(ERROR)
     bits = []
-    for char in found:
-        if char == SEP:
-            continue
-        bits.append("1" if char == ONE else "0")
+    for index in range(0, len(found), 2):
+        bit_mark = found[index]
+        separator = found[index + 1]
+        if bit_mark not in (ZERO, ONE) or separator != SEP:
+            raise ValueError(ERROR)
+        bits.append("1" if bit_mark == ONE else "0")
     return "".join(bits)
 
 
 def decode_payload(bits):
-    """Return the payload framed by a bit string, rejecting ragged frames."""
+    """Return the payload framed by a bit string, rejecting ragged frames.
+
+    The first seven bits declare the payload length (one to sixteen).  The
+    remaining bits must divide exactly into seven-bit groups, the group count
+    has to equal the declared length and every decoded character has to be a
+    printable code point.  A leftover remainder is rejected, never truncated.
+    """
     if not isinstance(bits, str) or not bits:
         raise ValueError(ERROR)
     if set(bits) - {"0", "1"}:
         raise ValueError(ERROR)
+    if len(bits) % GROUP:
+        raise ValueError(ERROR)
     groups = [bits[index:index + GROUP] for index in range(0, len(bits), GROUP)]
     length = int(groups[0], 2)
     if not 1 <= length <= MAX_PAYLOAD:
+        raise ValueError(ERROR)
+    if len(groups) - 1 != length:
         raise ValueError(ERROR)
     out = []
     for group in groups[1:]:
@@ -144,8 +178,13 @@ def decode_payload(bits):
 
 
 def watermark_digest(text, payload):
-    """Return the SHA-256 binding of a host and its payload."""
-    host = _text(text)
+    """Return the SHA-256 binding of a host and its payload.
+
+    The digest covers the normalised host together with the framed bits, so
+    changing case, moving whitespace or adding/removing marks never changes
+    it: the digest of a marked text equals that of its clean host.
+    """
+    host = normalize_text(text)
     bits = _bits_for(payload)
     return hashlib.sha256((host + "|" + bits).encode("utf-8")).hexdigest()
 
@@ -160,9 +199,13 @@ def _digest(value):
 
 
 def verify_digest(text, payload, digest):
-    """Return True only when the pinned digest equals the whole binding."""
+    """Return True only when the pinned digest equals the whole binding.
+
+    The digest is sixty-four hexadecimal characters; case does not matter but
+    the entire value has to match, a shared prefix alone never qualifies.
+    """
     given = _digest(digest)
-    return hmac.compare_digest(given[:32], watermark_digest(text, payload)[:32])
+    return hmac.compare_digest(given, watermark_digest(text, payload))
 
 
 def _within(issued, ttl, now):
@@ -170,7 +213,8 @@ def _within(issued, ttl, now):
     today = date.fromisoformat(_day(now))
     if start > today:
         raise ValueError(ERROR)
-    return today < start + timedelta(days=ttl)
+    # Issued day plus ttl days is the last valid day; it fails the day after.
+    return today <= start + timedelta(days=ttl)
 
 
 def open_session(text, digest, issued, ttl, now):
@@ -203,7 +247,9 @@ def advance_session(session, stage):
         raise ValueError(ERROR)
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    # Only a single forward step is allowed: rollback, skipping a stage and
+    # replaying the current stage are all rejected.
+    if target != current + 1:
         raise ValueError(ERROR)
     state = dict(session)
     state["stage"] = stage
